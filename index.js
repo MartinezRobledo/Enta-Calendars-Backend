@@ -5,6 +5,7 @@ const cors = require('cors');
 const { dbConnection } = require('./database/config');
 const { crearRoles } = require('./libs/initialSetup');
 const { maintainAllCalendars, startCalendarMaintenanceScheduler } = require('./services/calendar-maintenance');
+const { initializeCalendarClients } = require('./services/calendar-clients');
 
 // Crear el servidor de express
 const app = express();
@@ -38,6 +39,7 @@ const startServer = async () => {
     try {
         await dbConnection();
         await crearRoles();
+        await initializeCalendarClients();
         startCalendarMaintenanceScheduler();
         app.listen(process.env.PORT, () => {
             console.log(`Servidor corriendo en puerto ${process.env.PORT}`);

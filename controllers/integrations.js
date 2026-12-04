@@ -4,6 +4,8 @@ const AA_PAGE_SIZE = 100;
 const AA_MAX_ITEMS = 1000;
 const Usuario = require('../models/Usuario');
 const { writeAudit, withAuditTransaction } = require('../helpers/audit');
+const { scheduleEndpoint, validBalanceChanges, prepareBalanceChange, matchesBalanceChange } = require('../helpers/automationAnywhereBalance');
+const activeBalanceBatches = new Set();
 
 const fetchAutomationAnywhereJson = async (url, options) => {
     const response = await fetch(url, {
@@ -18,7 +20,7 @@ const fetchAutomationAnywhereJson = async (url, options) => {
         throw error;
     }
 
-    return response.json();
+    return response.status === 204 ? null : response.json();
 };
 
 const listAutomationAnywhere = async (controlRoom, token, endpoint, body) => {
@@ -344,4 +346,119 @@ const updateAutomationAnywherePreferences = async (req, res) => {
     }
 };
 
-module.exports = { connectUiPath, connectAutomationAnywhere, getAutomationAnywhereOverview, updateAutomationAnywherePreferences };
+const applyAutomationAnywhereBalance = async (req, res) => {
+    const { controlRoomUrl, username, apiKey, changes } = req.body || {};
+    const reject = (status, msg, extra) => res.status(status).json({ ok: false, msg, ...extra });
+    if (typeof username !== 'string' || !username.trim() || typeof apiKey !== 'string' || !apiKey.trim()
+        || !validBalanceChanges(changes, AA_MAX_ITEMS)) {
+        return reject(400, 'Revisá las credenciales y la propuesta de balance.');
+    }
+
+    let controlRoom;
+    try {
+        controlRoom = new URL(controlRoomUrl);
+    } catch {
+        return reject(400, 'La dirección del Control Room no es válida.');
+    }
+    if (controlRoom.protocol !== 'https:' || !controlRoom.hostname.endsWith(AUTOMATION_ANYWHERE_HOST_SUFFIX)
+        || controlRoom.pathname !== '/' || controlRoom.search || controlRoom.hash
+        || controlRoom.username || controlRoom.password || controlRoom.port) {
+        return reject(400, 'Usá la dirección HTTPS de tu Control Room de Automation Anywhere.');
+    }
+    if (activeBalanceBatches.has(controlRoom.origin)) {
+        return reject(409, 'Ya se está aplicando un balance en este Control Room.');
+    }
+
+    activeBalanceBatches.add(controlRoom.origin);
+    try {
+        const { token } = await fetchAutomationAnywhereJson(`${controlRoom.origin}/v2/authentication`, {
+            method: 'POST',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: username.trim(), apiKey }),
+        });
+        if (!token) return reject(502, 'Automation Anywhere no devolvió un token de sesión.');
+
+        const [schedules, devices, user] = await Promise.all([
+            listAutomationAnywhere(controlRoom, token, `${scheduleEndpoint}/list`, {}),
+            listAutomationAnywhere(controlRoom, token, '/v2/devices/list', {}),
+            Usuario.findById(req.uid).select('automationAnywhereFixedScheduleIds').lean(),
+        ]);
+        if (!schedules.available || !devices.available || schedules.truncated || devices.truncated || !user) {
+            return reject(409, 'Se necesita una lectura completa de los schedules y recursos para aplicar el balance.');
+        }
+
+        const schedulesById = new Map(schedules.list.map((item) => [String(item.id), item]));
+        const fixedIds = new Set((user.automationAnywhereFixedScheduleIds || []).map(String));
+        const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Authorization': token };
+        const preflight = async (change) => {
+            const { scheduleId } = change;
+            const url = `${controlRoom.origin}${scheduleEndpoint}/${scheduleId}`;
+            const current = schedulesById.get(scheduleId);
+            if (fixedIds.has(scheduleId)) return { scheduleId, error: 'Está marcado como inamovible.' };
+            if (!current || current.updatedOn !== change.updatedOn) return { scheduleId, error: 'El schedule cambió desde que se calculó el balance.' };
+            try {
+                const detail = current.schedulerResponse || current.schedule
+                    ? current
+                    : await fetchAutomationAnywhereJson(url, { method: 'GET', headers });
+                return { scheduleId, url, ...prepareBalanceChange(change, current, detail, devices.list) };
+            } catch (error) {
+                return { scheduleId, error: error.status
+                    ? `No se pudo leer la configuración completa del schedule (HTTP ${error.status}).`
+                    : 'No se pudo leer la configuración completa del schedule.' };
+            }
+        };
+
+        const prepared = [];
+        for (let offset = 0; offset < changes.length; offset += 8) {
+            prepared.push(...await Promise.all(changes.slice(offset, offset + 8).map(preflight)));
+        }
+        const blocked = prepared.filter((entry) => entry.error).map(({ scheduleId, error }) => ({ scheduleId, status: 'blocked', error }));
+        if (blocked.length) {
+            return reject(409, 'Se detuvo el lote antes de aplicar cambios. Revisá los schedules indicados.', { results: blocked });
+        }
+
+        const results = prepared.map(({ scheduleId }) => ({ scheduleId, status: 'pending' }));
+        for (const [index, { scheduleId, url, payload }] of prepared.entries()) {
+            const result = results[index];
+            try {
+                const response = await fetchAutomationAnywhereJson(url, { method: 'PUT', headers, body: JSON.stringify(payload) });
+                if (matchesBalanceChange(response, payload, scheduleId)
+                    || matchesBalanceChange(await fetchAutomationAnywhereJson(url, { method: 'GET', headers }), payload, scheduleId)) {
+                    result.status = 'applied';
+                    continue;
+                }
+                result.status = 'unknown';
+                result.error = 'La API respondió, pero no se pudo verificar el cambio.';
+            } catch (error) {
+                result.status = error.status >= 400 && error.status < 500 && error.status !== 408 ? 'rejected' : 'unknown';
+                result.error = error.status ? `Control Room respondió HTTP ${error.status}.` : 'Se perdió la respuesta de Control Room.';
+            }
+            break;
+        }
+
+        const ok = results.every(({ status }) => status === 'applied');
+        try {
+            await writeAudit(req, {
+                action: 'automation-anywhere.balance.apply',
+                entity: 'control-room',
+                entityId: controlRoom.hostname,
+                summary: 'Confirmó la aplicación de una propuesta de balance en Automation Anywhere',
+                metadata: { results: results.map(({ scheduleId, status }) => ({ scheduleId, status })) },
+            });
+        } catch {
+            console.error('No se pudo registrar el resultado del balance en la auditoría local.');
+        }
+        return res.json({
+            ok,
+            results,
+            msg: ok ? 'Control Room confirmó todos los cambios.' : 'Se interrumpió el lote. Revisá el resultado de cada schedule y actualizá el planificador.',
+        });
+    } catch (error) {
+        if (error.status === 401 || error.status === 403) return reject(401, 'Automation Anywhere rechazó el usuario o la API Key.');
+        return reject(502, 'No se pudo validar la propuesta con Automation Anywhere.');
+    } finally {
+        activeBalanceBatches.delete(controlRoom.origin);
+    }
+};
+
+module.exports = { connectUiPath, connectAutomationAnywhere, getAutomationAnywhereOverview, updateAutomationAnywherePreferences, applyAutomationAnywhereBalance };

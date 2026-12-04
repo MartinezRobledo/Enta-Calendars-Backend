@@ -1,6 +1,8 @@
 const Calendars = require('../models/Calendars');
+const CalendarConfiguration = require('../models/CalendarConfiguration');
 const Feriados = require('../models/Feriados');
 const { writeAudit, withAuditTransaction } = require('../helpers/audit');
+const { createHash } = require('node:crypto');
 
 const ARGENTINA_TIME_ZONE = 'America/Argentina/Buenos_Aires';
 const datePartsFormatter = new Intl.DateTimeFormat('en-CA', {
@@ -102,6 +104,39 @@ const monthdaySelectors = (data) => String(data.byMonthdayStr || '').trim()
 const selectedWeekdays = (data) => {
     const weekdays = Object.values(data.byWeekday || {}).map(Number).filter((day) => Number.isInteger(day) && day >= 0 && day <= 6);
     return weekdays.length || !data.allDays ? weekdays : [0, 1, 2, 3, 4, 5, 6];
+};
+
+const sortedSet = (values) => [...new Set(values)].sort();
+
+const calendarFingerprint = (years) => {
+    const rules = [];
+    let previous;
+    for (const { año, capasStore } of [...years].sort((a, b) => a.año - b.año)) {
+        const signature = JSON.stringify((capasStore || []).map((layer) => {
+            const data = layer.data || {};
+            const parent = layer.dependienteDe ?? null;
+            const relativeDate = (value) => {
+                const parts = value && localDateParts(value);
+                return parts ? [parts.year - Number(año), parts.month, parts.day] : null;
+            };
+            return [
+                parent, Boolean(layer.esPadre?.length),
+                relativeDate(data.initCalendar), relativeDate(data.finishCalendar),
+                sortedSet(selectedWeekdays(data)),
+                sortedSet(parent === null ? monthdaySelectors(data) : (data.byMonthday || []).map(Number)),
+                data.agrupar ? Object.keys(data.byWeekday || {}).length || (data.allDays ? 7 : 0) : null,
+                data.withHolidays !== false,
+            ];
+        }));
+        // The rolling years can repeat the same rules. Only record rule changes.
+        if (signature !== previous) {
+            rules.push([previous === undefined ? null : Number(año), signature]);
+            previous = signature;
+        }
+    }
+    const remove = sortedSet(years.flatMap((year) => year.aditionalDaysToRemove || []).map(monthDayKey).filter(Boolean));
+    const add = sortedSet(years.flatMap((year) => year.aditionalDaysToAdd || []).map(monthDayKey).filter((key) => key && !remove.includes(key)));
+    return createHash('sha256').update(JSON.stringify([rules, add, remove])).digest('hex');
 };
 
 const isSelectedMonthday = (day, monthLength, selectors) => selectors.length === 0 || selectors.some((selector) => (
@@ -343,51 +378,50 @@ const writeSystemMaintenanceAudit = async (calendar, result, reason, session) =>
     }, session);
 };
 
-const ensureCalendarYears = async (calendarId, { reason = 'calendar_read', currentYear = argentinaYear(), recalculateYears = [] } = {}) => {
-    const calendar = await Calendars.findOne({ _id: calendarId, deletedAt: null }).lean();
+const ensureCalendarYears = async (assignment, { reason = 'calendar_read', currentYear = argentinaYear(), recalculateYears = [] } = {}) => {
+    const calendar = await CalendarConfiguration.findById(assignment.configurationId).lean();
     if (!calendar) return { changed: false, calendar: null };
     const preliminary = await completeYears(calendar, currentYear, { recalculateYears });
     if (!preliminary.changed) return { ...preliminary, calendar };
 
     return withAuditTransaction(async (session) => {
-        const latest = await Calendars.findOne({ _id: calendarId, deletedAt: null }).session(session).lean();
+        const latest = await CalendarConfiguration.findById(assignment.configurationId).session(session).lean();
         if (!latest) return { changed: false, calendar: null };
         const result = await completeYears(latest, currentYear, { recalculateYears });
         if (!result.changed) return { ...result, calendar: latest };
 
-        const saved = await Calendars.findOneAndUpdate(
-            { _id: latest._id, deletedAt: null },
-            { $set: { añosStore: result.calendar.añosStore } },
+        const saved = await CalendarConfiguration.findByIdAndUpdate(
+            latest._id,
+            { $set: { añosStore: result.calendar.añosStore, fingerprint: calendarFingerprint(result.calendar.añosStore) } },
             { new: true, runValidators: true, session }
         );
         if (!saved) return { ...result, calendar: null };
-        await writeSystemMaintenanceAudit(latest, result, reason, session);
+        await writeSystemMaintenanceAudit(assignment, result, reason, session);
         return { ...result, calendar: saved.toObject() };
     });
 };
 
 const maintainAllCalendars = async ({ reason = 'startup', currentYear = argentinaYear(), year = null, recalculateYears = [] } = {}) => {
-    const filter = { deletedAt: null };
-    const cursor = Calendars.find(filter).select('_id').lean().cursor();
+    const cursor = Calendars.aggregate([
+        { $match: { deletedAt: null } },
+        { $group: { _id: '$configurationId', assignment: { $first: '$$ROOT' } } },
+    ]).cursor();
     const summary = { checked: 0, updated: 0, failed: 0 };
     for await (const item of cursor) {
         summary.checked += 1;
         try {
-            const result = year == null
-                ? await ensureCalendarYears(item._id, { reason, currentYear, recalculateYears })
-                : await ensureCalendarYearsForHolidayYear(item._id, year, { reason, currentYear });
+            const result = await ensureCalendarYears(item.assignment, {
+                reason: year == null ? reason : `${reason}:${year}`,
+                currentYear,
+                recalculateYears: year == null ? recalculateYears : [year],
+            });
             if (result.changed) summary.updated += 1;
         } catch (error) {
             summary.failed += 1;
-            console.error(`No se pudo mantener el calendario ${item._id}:`, error.message);
+            console.error(`No se pudo mantener la configuración ${item._id}:`, error.message);
         }
     }
     return summary;
-};
-
-const ensureCalendarYearsForHolidayYear = async (calendarId, year, { reason = 'holiday_update', currentYear = argentinaYear() } = {}) => {
-    // Recalculate the full rolling range so cross-year dependencies and manual days stay consistent.
-    return ensureCalendarYears(calendarId, { reason: `${reason}:${year}`, currentYear, recalculateYears: [year] });
 };
 
 const invalidateHolidayCache = (year) => holidayCache.delete(Number(year));
@@ -409,9 +443,9 @@ const startCalendarMaintenanceScheduler = () => {
 
 module.exports = {
     argentinaYear,
+    calendarFingerprint,
     completeYears,
     ensureCalendarYears,
-    ensureCalendarYearsForHolidayYear,
     maintainAllCalendars,
     startCalendarMaintenanceScheduler,
     invalidateHolidayCache,

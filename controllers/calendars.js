@@ -1,177 +1,328 @@
+const { randomUUID } = require('node:crypto');
 const Calendars = require('../models/Calendars');
+const CalendarClient = require('../models/CalendarClient');
+const CalendarConfiguration = require('../models/CalendarConfiguration');
 const { writeAudit, withAuditTransaction } = require('../helpers/audit');
 const { getAccessibleCalendarOwners, canAccessCalendar } = require('../helpers/calendar-access');
-const { argentinaYear, completeYears, ensureCalendarYears, writeSystemMaintenanceAudit } = require('../services/calendar-maintenance');
+const { clientNameKey } = require('../services/calendar-clients');
+const { argentinaYear, calendarFingerprint, completeYears, ensureCalendarYears, writeSystemMaintenanceAudit } = require('../services/calendar-maintenance');
+
+const active = { deletedAt: null };
+
+class CalendarError extends Error {
+    constructor(status, message, duplicate) {
+        super(message);
+        this.status = status;
+        this.duplicate = duplicate;
+    }
+}
+
+const handleError = (res, error, fallback) => {
+    if (error instanceof CalendarError) {
+        return res.status(error.status).json({ ok: false, msg: error.message, duplicate: error.duplicate });
+    }
+    if (error.name === 'ValidationError' || error.name === 'CastError') {
+        return res.status(400).json({ ok: false, msg: 'La configuración del calendario no es válida.' });
+    }
+    if (error.code === 11000) {
+        return res.status(409).json({ ok: false, msg: 'Ya existe un calendario con esa configuración o identificador.' });
+    }
+    console.error(fallback, error);
+    return res.status(500).json({ ok: false, msg: fallback });
+};
+
+const calendarTitle = (value) => {
+    const title = typeof value === 'string' ? value.trim() : '';
+    if (!title || title.length > 200) throw new CalendarError(400, 'Ingresá un nombre de calendario de hasta 200 caracteres.');
+    return title;
+};
+
+const lockClient = async (cliente, session) => {
+    // Serialize changes to a customer's assignments, including concurrent restores.
+    const result = await CalendarClient.updateOne({ _id: cliente }, { $inc: { revision: 1 } }, { session });
+    if (!result.matchedCount) throw new CalendarError(404, 'Seleccioná un cliente existente.');
+};
+
+const ensureAvailableTitle = async (cliente, titleStore, session, currentId) => {
+    const filter = { ...active, cliente, titleStore };
+    if (currentId) filter._id = { $ne: currentId };
+    if (await Calendars.exists(filter).session(session)) {
+        throw new CalendarError(409, 'Ya existe un calendario activo con ese nombre para el cliente.');
+    }
+};
+
+const ensureAvailableConfiguration = async (cliente, configurationId, session, currentId) => {
+    const filter = { ...active, cliente, configurationId };
+    if (currentId) filter._id = { $ne: currentId };
+    if (await Calendars.exists(filter).session(session)) {
+        throw new CalendarError(409, 'El cliente ya usa esta configuración de calendario.');
+    }
+};
+
+const getAssignment = async (user, filter, session) => {
+    const assignment = await Calendars.findOne(filter).session(session || null).lean();
+    if (!assignment) throw new CalendarError(404, 'Calendario no encontrado.');
+    if (!(await canAccessCalendar(user, assignment))) throw new CalendarError(403, 'No tienes acceso a este calendario.');
+    return assignment;
+};
+
+const completeConfiguration = async (years) => {
+    if (!Array.isArray(years) || !years.length || years.some((year) => !year || !Array.isArray(year.capasStore) || !year.capasStore.length)) {
+        throw new CalendarError(400, 'El calendario debe tener al menos un año y una capa de reglas.');
+    }
+    const draft = new CalendarConfiguration({ añosStore: years });
+    await draft.validate(['añosStore']);
+    if (new Set(draft.añosStore.map((year) => year.año)).size !== years.length) {
+        throw new CalendarError(400, 'El calendario tiene años repetidos.');
+    }
+    const currentYear = argentinaYear();
+    const completion = await completeYears(draft.toObject(), currentYear, { recalculateYears: [currentYear - 1, currentYear, currentYear + 1] });
+    return { completion, fingerprint: calendarFingerprint(completion.calendar.añosStore) };
+};
+
+const presentCalendar = (assignment, configuration, usageCount) => ({
+    ...assignment,
+    añosStore: configuration.añosStore,
+    configurationRevision: configuration.revision,
+    usageCount,
+});
+
+const layerLabels = (years) => JSON.stringify(years.map((year) =>
+    [year.año, (year.capasStore || []).map((layer) => layer.title)]));
+
+const findReusableAssignment = (configurationId, session) =>
+    Calendars.findOne({ ...active, configurationId })
+        .select('_id cliente titleStore')
+        .session(session || null)
+        .lean();
+
+const duplicateConfiguration = async (configuration, cliente, session) => {
+    const sameClient = await Calendars.exists({ ...active, cliente, configurationId: configuration._id }).session(session || null);
+    if (sameClient) throw new CalendarError(409, 'El cliente ya usa esta configuración de calendario.');
+    const duplicate = await findReusableAssignment(configuration._id, session);
+    if (duplicate) throw new CalendarError(409, 'Ya existe esta configuración. Podés reutilizarla con un nombre para este cliente.', duplicate);
+};
+
+const createCalendarClient = async (req, res) => {
+    const name = typeof req.body.name === 'string' ? req.body.name.normalize('NFKC').replace(/\s+/g, ' ').trim() : '';
+    const nameKey = clientNameKey(name);
+    if (!name || name.length > 100 || ['all', 'clients', '.', '..'].includes(nameKey)) {
+        return res.status(400).json({ ok: false, msg: 'Ingresá un nombre de cliente válido de hasta 100 caracteres.' });
+    }
+    try {
+        await withAuditTransaction(async (session) => {
+            await CalendarClient.create([{ _id: name, nameKey }], { session });
+            await writeAudit(req, { action: 'calendar.client.create', entity: 'calendar-client', entityId: name, summary: `Creó el cliente ${name}` }, session);
+        });
+        res.status(201).json({ ok: true, client: name });
+    } catch (error) {
+        if (error.code === 11000) return res.status(409).json({ ok: false, msg: 'Ya existe un cliente con ese nombre.' });
+        return handleError(res, error, 'No se pudo crear el cliente.');
+    }
+};
+
+const getCalendarClients = async (_req, res) => {
+    try {
+        const clients = (await CalendarClient.distinct('_id'))
+            .sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+        res.json({ ok: true, clients });
+    } catch (error) {
+        handleError(res, error, 'No se pudieron obtener los clientes.');
+    }
+};
 
 const createCalendar = async (req, res) => {
+    let fingerprint;
+    const cliente = typeof req.body.cliente === 'string' ? req.body.cliente.trim() : req.user.name;
     try {
-        const { _id, titleStore } = req.body;
-        const cliente = String(req.body.cliente || req.user.name).trim();
-        if (!_id) return res.status(400).json({ ok: false, msg: 'El identificador del calendario es obligatorio.' });
-        if (!cliente) return res.status(400).json({ ok: false, msg: 'El cliente es obligatorio.' });
-        const existingClients = await Calendars.distinct('cliente', { deletedAt: null });
-        if (existingClients.length && !existingClients.includes(cliente)) {
-            return res.status(400).json({ ok: false, msg: 'Selecciona un cliente existente.' });
-        }
-        if (await Calendars.findById(_id)) return res.status(409).json({ ok: false, msg: 'Ya existe un calendario con el mismo ID.' });
-        if (await Calendars.findOne({ titleStore, cliente, deletedAt: null })) return res.status(409).json({ ok: false, msg: 'Ya existe un calendario con el mismo título.' });
-        const source = { ...req.body, cliente };
-        const currentYear = argentinaYear();
-        const completion = await completeYears(source, currentYear, { recalculateYears: [currentYear - 1, currentYear, currentYear + 1] });
+        const titleStore = calendarTitle(req.body.titleStore);
+        const _id = typeof req.body._id === 'string' && req.body._id ? req.body._id : randomUUID();
+        const prepared = await completeConfiguration(req.body.añosStore);
+        const { completion } = prepared;
+        fingerprint = prepared.fingerprint;
         const calendar = await withAuditTransaction(async (session) => {
-            const created = new Calendars({ ...source, añosStore: completion.calendar.añosStore, updatedBy: req.uid });
-            await created.save({ session });
-            await writeAudit(req, { action: 'calendar.create', entity: 'calendar', entityId: created._id, summary: `Creó el calendario ${created.titleStore}`, metadata: { cliente: created.cliente, configuration: created.añosStore } }, session);
-            if (completion.changed) await writeSystemMaintenanceAudit(created, completion, 'calendar_create', session);
-            return created;
+            await lockClient(cliente, session);
+            await ensureAvailableTitle(cliente, titleStore, session);
+            let configuration = await CalendarConfiguration.findOne({ fingerprint }).session(session);
+            if (configuration) {
+                await duplicateConfiguration(configuration, cliente, session);
+            } else {
+                [configuration] = await CalendarConfiguration.create([{ fingerprint, añosStore: completion.calendar.añosStore }], { session });
+            }
+            const [assignment] = await Calendars.create([{ _id, cliente, titleStore, configurationId: configuration._id, updatedBy: req.uid }], { session });
+            await writeAudit(req, {
+                action: 'calendar.create', entity: 'calendar', entityId: _id, summary: `Creó el calendario ${titleStore}`,
+                metadata: { cliente, configuration: configuration.añosStore },
+            }, session);
+            if (completion.changed) await writeSystemMaintenanceAudit(assignment, completion, 'calendar_create', session);
+            return presentCalendar(assignment.toJSON(), configuration, 1);
         });
         res.status(201).json({ ok: true, calendar });
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ ok: false, msg: 'Error al guardar el calendario.' });
+        if (error.keyPattern?.fingerprint) {
+            try {
+                const configuration = await CalendarConfiguration.findOne({ fingerprint }).lean();
+                if (configuration) await duplicateConfiguration(configuration, cliente);
+            } catch (duplicateError) {
+                return handleError(res, duplicateError, 'No se pudo comprobar si la configuración ya existe.');
+            }
+        }
+        return handleError(res, error, 'No se pudo guardar el calendario.');
+    }
+};
+
+const linkCalendar = async (req, res) => {
+    try {
+        const { sourceId, cliente } = req.body;
+        const titleStore = calendarTitle(req.body.titleStore);
+        if (typeof sourceId !== 'string' || typeof cliente !== 'string') {
+            throw new CalendarError(400, 'Seleccioná el calendario original y el cliente de destino.');
+        }
+        const calendar = await withAuditTransaction(async (session) => {
+            await lockClient(cliente, session);
+            const source = await getAssignment(req.user, { ...active, _id: sourceId }, session);
+            await ensureAvailableConfiguration(cliente, source.configurationId, session);
+            await ensureAvailableTitle(cliente, titleStore, session);
+            const [assignment] = await Calendars.create([{
+                _id: randomUUID(), cliente, titleStore, configurationId: source.configurationId, updatedBy: req.uid,
+            }], { session });
+            await writeAudit(req, {
+                action: 'calendar.link', entity: 'calendar', entityId: assignment._id, summary: `Reutilizó el calendario como ${titleStore}`,
+                metadata: { cliente, sourceId, sourceClient: source.cliente, configurationId: source.configurationId },
+            }, session);
+            return assignment;
+        });
+        res.status(201).json({ ok: true, calendar });
+    } catch (error) {
+        handleError(res, error, 'No se pudo reutilizar el calendario.');
     }
 };
 
 const updateCalendar = async (req, res) => {
     try {
         const { _id, calendario } = req.body;
-        if (!_id || !calendario) return res.status(400).json({ ok: false, msg: 'Faltan datos del calendario.' });
-        const current = await Calendars.findOne({ _id, deletedAt: null });
-        if (!current) return res.status(404).json({ ok: false, msg: 'Calendario no encontrado.' });
-        if (!(await canAccessCalendar(req.user, current))) return res.status(403).json({ ok: false, msg: 'No tienes acceso a este calendario.' });
-        const submittedFields = {
-            titleStore: calendario.titleStore,
-            añosStore: calendario.añosStore,
-            cliente: current.cliente,
-        };
-        const currentYear = argentinaYear();
-        const completion = await completeYears(
-            { ...current.toObject(), ...submittedFields },
-            currentYear,
-            { recalculateYears: [currentYear - 1, currentYear, currentYear + 1] }
-        );
-        const calendarFields = { ...submittedFields, añosStore: completion.calendar.añosStore };
-        const updated = { ...calendarFields, updatedBy: req.uid, fechaActualizacion: new Date() };
-        if (await Calendars.exists({ _id: { $ne: current._id }, titleStore: updated.titleStore, cliente: updated.cliente, deletedAt: null })) {
-            return res.status(409).json({ ok: false, msg: 'Ya existe un calendario activo con ese título para el cliente.' });
-        }
-        const previous = current.toObject();
-        const changes = Object.fromEntries(Object.entries(submittedFields).filter(([key, value]) => JSON.stringify(previous[key]) !== JSON.stringify(value)).map(([key, value]) => [key, { before: previous[key] ?? null, after: value }]));
+        if (typeof _id !== 'string' || !calendario) throw new CalendarError(400, 'Faltan datos del calendario.');
+        const titleStore = calendarTitle(calendario.titleStore);
+        const prepared = await completeConfiguration(calendario.añosStore);
         const saved = await withAuditTransaction(async (session) => {
-            const updatedCalendar = await Calendars.findByIdAndUpdate(current._id, { $set: updated }, { new: true, runValidators: true, session });
-            if (!updatedCalendar) throw new Error('El calendario dejó de estar disponible durante la actualización.');
-            await writeAudit(req, { action: 'calendar.update', entity: 'calendar', entityId: updatedCalendar._id, summary: `Actualizó el calendario ${updatedCalendar.titleStore}`, metadata: { cliente: updatedCalendar.cliente, changes } }, session);
-            if (completion.changed) await writeSystemMaintenanceAudit(updatedCalendar, completion, 'calendar_update', session);
-            return updatedCalendar;
+            const assignment = await getAssignment(req.user, { ...active, _id }, session);
+            await lockClient(assignment.cliente, session);
+            const configuration = await CalendarConfiguration.findById(assignment.configurationId).session(session);
+            if (!configuration) throw new CalendarError(404, 'No se encontró la configuración.');
+            if (calendario.configurationRevision != null && calendario.configurationRevision !== configuration.revision) {
+                throw new CalendarError(409, 'La configuración cambió. Volvé a abrir el calendario antes de guardar.');
+            }
+            if (titleStore !== assignment.titleStore) await ensureAvailableTitle(assignment.cliente, titleStore, session, _id);
+            const now = new Date();
+            const changes = {};
+            if (titleStore !== assignment.titleStore) changes.titleStore = { before: assignment.titleStore, after: titleStore };
+            const rulesChanged = prepared.fingerprint !== configuration.fingerprint;
+            const labelsChanged = layerLabels(prepared.completion.calendar.añosStore) !== layerLabels(configuration.añosStore);
+            if (rulesChanged || labelsChanged) {
+                if (rulesChanged && await CalendarConfiguration.exists({ fingerprint: prepared.fingerprint }).session(session)) {
+                    throw new CalendarError(409, 'Ya existe un calendario con esta configuración. Podés reutilizarlo desde el monitor.');
+                }
+                changes.añosStore = { before: configuration.añosStore.toObject(), after: prepared.completion.calendar.añosStore };
+                configuration.añosStore = prepared.completion.calendar.añosStore;
+                configuration.fingerprint = prepared.fingerprint;
+                configuration.revision += 1;
+                await configuration.save({ session });
+                await Calendars.updateMany({ ...active, configurationId: configuration._id }, { $set: { fechaActualizacion: now, updatedBy: req.uid } }, { session });
+                if (prepared.completion.changed) await writeSystemMaintenanceAudit(assignment, prepared.completion, 'calendar_update', session);
+            }
+            const updated = await Calendars.findByIdAndUpdate(_id, {
+                $set: { titleStore, fechaActualizacion: now, updatedBy: req.uid },
+            }, { new: true, runValidators: true, session }).lean();
+            const usageCount = await Calendars.countDocuments({ ...active, configurationId: configuration._id }).session(session);
+            await writeAudit(req, {
+                action: 'calendar.update', entity: 'calendar', entityId: _id, summary: `Actualizó el calendario ${titleStore}`,
+                metadata: { cliente: assignment.cliente, configurationId: configuration._id, usageCount, changes },
+            }, session);
+            return presentCalendar(updated, configuration, usageCount);
         });
         res.json({ ok: true, calendar: saved });
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ ok: false, msg: 'Error al actualizar el calendario.' });
-    }
-};
-
-const getCalendarClients = async (req, res) => {
-    try {
-        const clients = (await Calendars.distinct('cliente', { deletedAt: null }))
-            .filter((client) => typeof client === 'string' && client.trim())
-            .sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
-        res.json({ ok: true, clients });
-    } catch (error) {
-        console.error('No se pudieron obtener los clientes:', error.message);
-        res.status(500).json({ ok: false, msg: 'No se pudieron obtener los clientes.' });
+        handleError(res, error, 'No se pudo actualizar el calendario.');
     }
 };
 
 const getCalendars = async (req, res) => {
     try {
         const owners = await getAccessibleCalendarOwners(req.user);
-        if (owners !== null && !owners.includes(req.params.user)) return res.status(403).json({ ok: false, msg: 'No tienes acceso a esos calendarios.' });
+        const cliente = req.params.user;
+        if (owners !== null && !owners.includes(cliente)) throw new CalendarError(403, 'No tienes acceso a esos calendarios.');
         const skip = Math.min(1000000, Math.max(0, Number.parseInt(req.query.skip, 10) || 0));
-        const requestedLimit = Number.parseInt(req.query.limit, 10) || 48;
-        const limit = Math.min(100, Math.max(1, requestedLimit));
+        const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 48));
         const search = String(req.query.search || '').trim();
-        const filter = { deletedAt: null };
-        if (req.params.user !== 'all') filter.cliente = req.params.user;
-
+        const filter = { ...active };
+        if (cliente !== 'all') filter.cliente = cliente;
         if (search) {
             const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             filter.titleStore = { $regex: escapedSearch, $options: 'i' };
         }
-
-        // The monitor gets only card metadata, one page at a time. Full
-        // configurations are fetched by GET /:user/:id when opened/exported.
         const [total, calendars] = await Promise.all([
             Calendars.countDocuments(filter),
-            Calendars.find(filter)
-                .select('_id titleStore fechaActualizacion cliente')
-                .sort({ titleStore: 1, _id: 1 })
-                .skip(skip)
-                .limit(limit)
-                .lean(),
+            Calendars.find(filter).select('_id titleStore fechaActualizacion cliente configurationId')
+                .sort({ titleStore: 1, _id: 1 }).skip(skip).limit(limit).lean(),
         ]);
-        await writeAudit(req, { action: 'calendar.list', entity: 'calendar', summary: 'Consultó calendarios', metadata: { cliente: req.params.user, count: calendars.length } });
+        await writeAudit(req, { action: 'calendar.list', entity: 'calendar', summary: 'Consultó calendarios', metadata: { cliente, count: calendars.length } });
         res.json({ ok: true, calendars, pagination: { skip, limit, total, hasMore: skip + calendars.length < total } });
     } catch (error) {
-        console.error('No se pudieron obtener los calendarios:', error.message);
-        res.status(500).json({ ok: false, msg: 'No se pudieron obtener los calendarios.' });
+        handleError(res, error, 'No se pudieron obtener los calendarios.');
     }
 };
 
 const getCalendar = async (req, res) => {
     try {
-        const calendar = await Calendars.findOne({ _id: req.params.id, deletedAt: null });
-        if (!calendar) return res.status(404).json({ ok: false, msg: 'Calendario no encontrado.' });
-        if (calendar.cliente !== req.params.user) return res.status(404).json({ ok: false, msg: 'Calendario no encontrado.' });
-        if (!(await canAccessCalendar(req.user, calendar))) return res.status(403).json({ ok: false, msg: 'No tienes acceso a este calendario.' });
-        const maintenance = await ensureCalendarYears(calendar._id, { reason: 'calendar_open' });
-        res.json({ ok: true, calendar: maintenance.calendar || calendar });
+        const assignment = await getAssignment(req.user, { ...active, _id: req.params.id, cliente: req.params.user });
+        const { calendar: configuration } = await ensureCalendarYears(assignment, { reason: 'calendar_open' });
+        if (!configuration) throw new CalendarError(404, 'No se encontró la configuración.');
+        const usageCount = await Calendars.countDocuments({ ...active, configurationId: configuration._id });
+        res.json({ ok: true, calendar: presentCalendar(assignment, configuration, usageCount) });
     } catch (error) {
-        console.error('No se pudo obtener el calendario:', error.message);
-        res.status(500).json({ ok: false, msg: 'No se pudo obtener el calendario.' });
+        handleError(res, error, 'No se pudo obtener el calendario.');
     }
 };
 
 const deleteCalendar = async (req, res) => {
     try {
-        const existing = await Calendars.findOne({ _id: req.params.id, deletedAt: null });
-        if (!existing) return res.status(404).json({ ok: false, message: 'Calendario no encontrado.' });
-        if (!(await canAccessCalendar(req.user, existing))) return res.status(403).json({ ok: false, msg: 'No tienes acceso a este calendario.' });
-        const calendar = await withAuditTransaction(async (session) => {
-            const deleted = await Calendars.findOneAndUpdate({ _id: req.params.id, deletedAt: null }, { $set: { deletedAt: new Date(), deletedBy: req.uid } }, { new: true, session });
-            if (!deleted) return null;
-            await writeAudit(req, { action: 'calendar.delete', entity: 'calendar', entityId: deleted._id, summary: `Eliminó el calendario ${deleted.titleStore}`, metadata: { title: deleted.titleStore, cliente: deleted.cliente } }, session);
-            return deleted;
+        await withAuditTransaction(async (session) => {
+            const assignment = await getAssignment(req.user, { ...active, _id: req.params.id }, session);
+            await lockClient(assignment.cliente, session);
+            await Calendars.updateOne({ _id: assignment._id }, { $set: { deletedAt: new Date(), deletedBy: req.uid } }, { session });
+            await writeAudit(req, {
+                action: 'calendar.delete', entity: 'calendar', entityId: assignment._id, summary: `Eliminó el calendario ${assignment.titleStore}`,
+                metadata: { title: assignment.titleStore, cliente: assignment.cliente },
+            }, session);
         });
-        if (!calendar) return res.status(404).json({ ok: false, message: 'Calendario no encontrado.' });
         res.json({ ok: true, message: 'Calendario eliminado (se puede restaurar).' });
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ ok: false, msg: 'No se pudo eliminar el calendario.' });
+        handleError(res, error, 'No se pudo eliminar el calendario.');
     }
 };
 
 const restoreCalendar = async (req, res) => {
     try {
-        const deleted = await Calendars.findOne({ _id: req.params.id, deletedAt: { $ne: null } });
-        if (!deleted) return res.status(404).json({ ok: false, msg: 'No se encontró un calendario eliminado con ese ID.' });
-        if (!(await canAccessCalendar(req.user, deleted))) return res.status(403).json({ ok: false, msg: 'No tienes acceso a este calendario.' });
-        if (await Calendars.exists({ _id: { $ne: deleted._id }, titleStore: deleted.titleStore, cliente: deleted.cliente, deletedAt: null })) {
-            return res.status(409).json({ ok: false, msg: 'No se puede restaurar: existe otro calendario activo con el mismo título.' });
-        }
-        const calendar = await withAuditTransaction(async (session) => {
-            const restored = await Calendars.findOneAndUpdate({ _id: req.params.id, deletedAt: { $ne: null } }, { $set: { deletedAt: null, deletedBy: null, updatedBy: req.uid } }, { new: true, session });
-            if (!restored) return null;
-            await writeAudit(req, { action: 'calendar.restore', entity: 'calendar', entityId: restored._id, summary: `Restauró el calendario ${restored.titleStore}`, metadata: { cliente: restored.cliente } }, session);
+        const assignment = await withAuditTransaction(async (session) => {
+            const deleted = await getAssignment(req.user, { _id: req.params.id, deletedAt: { $ne: null } }, session);
+            await lockClient(deleted.cliente, session);
+            await ensureAvailableTitle(deleted.cliente, deleted.titleStore, session);
+            await ensureAvailableConfiguration(deleted.cliente, deleted.configurationId, session);
+            const restored = await Calendars.findByIdAndUpdate(deleted._id, {
+                $set: { deletedAt: null, deletedBy: null, updatedBy: req.uid },
+            }, { new: true, session }).lean();
+            await writeAudit(req, {
+                action: 'calendar.restore', entity: 'calendar', entityId: restored._id, summary: `Restauró el calendario ${restored.titleStore}`,
+                metadata: { cliente: restored.cliente },
+            }, session);
             return restored;
         });
-        if (!calendar) return res.status(404).json({ ok: false, msg: 'No se encontró un calendario eliminado con ese ID.' });
-        const maintenance = await ensureCalendarYears(calendar._id, { reason: 'calendar_restore' });
-        res.json({ ok: true, calendar: maintenance.calendar || calendar });
+        const { calendar: configuration } = await ensureCalendarYears(assignment, { reason: 'calendar_restore' });
+        const usageCount = await Calendars.countDocuments({ ...active, configurationId: assignment.configurationId });
+        res.json({ ok: true, calendar: presentCalendar(assignment, configuration, usageCount) });
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ ok: false, msg: 'No se pudo restaurar el calendario.' });
+        handleError(res, error, 'No se pudo restaurar el calendario.');
     }
 };
 
-module.exports = { createCalendar, getCalendarClients, getCalendars, getCalendar, deleteCalendar, updateCalendar, restoreCalendar };
+module.exports = { createCalendarClient, getCalendarClients, createCalendar, linkCalendar, updateCalendar, getCalendars, getCalendar, deleteCalendar, restoreCalendar };

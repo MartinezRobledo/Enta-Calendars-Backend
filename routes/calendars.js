@@ -7,12 +7,15 @@ const { validarJWT } = require('../middlewares/validar-jwt');
 const { requireRole } = require('../middlewares/require-role');
 const { validarCampos } = require('../middlewares/validar-campos');
 const { check } = require('express-validator');
-const { createCalendar, getCalendarClients, getCalendars, getCalendar, deleteCalendar, updateCalendar, restoreCalendar } = require('../controllers/calendars');
+const { createCalendarClient, getCalendarClients, createCalendar, linkCalendar, getCalendars, getCalendar, deleteCalendar, updateCalendar, restoreCalendar } = require('../controllers/calendars');
 
 const router = Router();
 
 // Todas tienes que pasar por la validación del JWT
 router.use( validarJWT );
+
+router.post('/clients', createCalendarClient);
+router.post('/link', linkCalendar);
 
 // Crear un nuevo calendario
 router.post(
